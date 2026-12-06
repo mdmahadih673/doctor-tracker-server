@@ -44,7 +44,10 @@ await Promise.all([
   usersCollection.createIndex({ role: 1, specialization: 1, createdAt: -1 }),
   usersCollection.createIndex({ role: 1, condition: 1, createdAt: -1 }),
   appointmentsCollection.createIndex({ doctorId: 1, status: 1, date: 1 }),
+  appointmentsCollection.createIndex({ status: 1, date: 1 }),
+  appointmentsCollection.createIndex({ status: 1, bookingStatus: 1 }),
   doctorPatientsCollection.createIndex({ doctorId: 1, patientId: 1 }, { unique: true }),
+  doctorPatientsCollection.createIndex({ doctorId: 1, status: 1, patientId: 1 }),
   doctorPatientsCollection.createIndex({ patientId: 1, status: 1 }),
 ]);
 await appointmentsCollection.updateMany(
@@ -121,6 +124,73 @@ app.get("/api/admin/overview", requireAdmin, async (_req, res) => {
       protected: adminEmails.includes(String(user.email).toLowerCase()) || String(_id) === String(_req.adminUser.id),
     })),
     appointments: appointments.map(({ _id, doctorEmail: _doctorEmail, patientId: _patientId, patientEmail: _patientEmail, reviewedByDoctorId: _reviewedByDoctorId, ...appointment }) => ({ ...appointment, id: String(_id) })),
+  });
+});
+
+app.get("/api/admin/analytics", requireAdmin, async (_req, res) => {
+  const now = new Date();
+  const firstMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 5, 1));
+  const nextMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
+  const fromDate = firstMonth.toISOString().slice(0, 10);
+  const toDate = nextMonth.toISOString().slice(0, 10);
+  const monthKeys = Array.from({ length: 6 }, (_, index) => {
+    const date = new Date(Date.UTC(firstMonth.getUTCFullYear(), firstMonth.getUTCMonth() + index, 1));
+    return date.toISOString().slice(0, 7);
+  });
+  const [totalDoctors, totalPatients, pendingListings, pendingBookings, monthlyUsers, monthlyAppointments, doctorRecords, bookedPatients, links] = await Promise.all([
+    usersCollection.countDocuments({ role: "doctor" }),
+    usersCollection.countDocuments({ role: "patient" }),
+    appointmentsCollection.countDocuments({ status: "available", approvalStatus: "pending" }),
+    appointmentsCollection.countDocuments({ status: "booked", $or: [{ bookingStatus: "pending" }, { bookingStatus: { $exists: false } }] }),
+    usersCollection.aggregate([
+      { $match: { role: { $in: ["doctor", "patient"] }, createdAt: { $gte: firstMonth, $lt: nextMonth } } },
+      { $group: { _id: { month: { $dateToString: { format: "%Y-%m", date: "$createdAt", timezone: "UTC" } }, role: "$role" }, count: { $sum: 1 } } },
+    ]).toArray(),
+    appointmentsCollection.aggregate([
+      { $match: { status: "booked", date: { $gte: fromDate, $lt: toDate } } },
+      { $group: { _id: { $substrBytes: ["$date", 0, 7] }, count: { $sum: 1 } } },
+    ]).toArray(),
+    usersCollection.find({ role: "doctor" }).project({ name: 1 }).toArray(),
+    appointmentsCollection.aggregate([
+      { $match: { status: "booked", patientId: { $type: "string" } } },
+      { $group: { _id: "$doctorId", patientIds: { $addToSet: "$patientId" } } },
+    ]).toArray(),
+    doctorPatientsCollection.find({}).project({ doctorId: 1, patientId: 1, status: 1 }).toArray(),
+  ]);
+  const monthMap = new Map(monthKeys.map((month) => [month, { month, doctors: 0, patients: 0, appointments: 0 }]));
+  for (const record of monthlyUsers) {
+    const row = monthMap.get(record._id.month);
+    if (row && record._id.role === "doctor") row.doctors = record.count;
+    if (row && record._id.role === "patient") row.patients = record.count;
+  }
+  for (const record of monthlyAppointments) {
+    const row = monthMap.get(record._id);
+    if (row) row.appointments = record.count;
+  }
+  const patientsByDoctor = new Map();
+  for (const record of doctorRecords) patientsByDoctor.set(String(record._id), { doctorId: String(record._id), doctorName: record.name, patientIds: new Set() });
+  for (const record of bookedPatients) {
+    const doctor = patientsByDoctor.get(record._id);
+    if (doctor) for (const patientId of record.patientIds) doctor.patientIds.add(patientId);
+  }
+  const removed = new Map();
+  for (const link of links) {
+    if (link.status === "removed") {
+      if (!removed.has(link.doctorId)) removed.set(link.doctorId, new Set());
+      removed.get(link.doctorId).add(link.patientId);
+    } else if (link.status === "active") {
+      const doctor = patientsByDoctor.get(link.doctorId);
+      if (doctor) doctor.patientIds.add(link.patientId);
+    }
+  }
+  const byDoctor = [...patientsByDoctor.values()].map((doctor) => {
+    const excluded = removed.get(doctor.doctorId) || new Set();
+    return { doctorId: doctor.doctorId, doctorName: doctor.doctorName, totalPatients: [...doctor.patientIds].filter((id) => !excluded.has(id)).length };
+  }).sort((a, b) => b.totalPatients - a.totalPatients || a.doctorName.localeCompare(b.doctorName));
+  return res.json({
+    summary: { totalDoctors, totalPatients, pendingListings, pendingBookings },
+    monthly: [...monthMap.values()],
+    patientsByDoctor: byDoctor,
   });
 });
 
