@@ -42,6 +42,7 @@ const doctorPatientsCollection = db.collection("doctorPatients");
 await Promise.all([
   usersCollection.createIndex({ role: 1, createdAt: -1 }),
   usersCollection.createIndex({ role: 1, specialization: 1, createdAt: -1 }),
+  usersCollection.createIndex({ role: 1, condition: 1, createdAt: -1 }),
   appointmentsCollection.createIndex({ doctorId: 1, status: 1, date: 1 }),
   doctorPatientsCollection.createIndex({ doctorId: 1, patientId: 1 }, { unique: true }),
   doctorPatientsCollection.createIndex({ patientId: 1, status: 1 }),
@@ -62,6 +63,7 @@ const auth = betterAuth({
       phone: { type: "string", required: false, input: true, returned: true },
       specialization: { type: "string", required: false, input: true, returned: true },
       hospital: { type: "string", required: false, input: true, returned: true },
+      condition: { type: "string", required: false, input: true, returned: true },
     },
   },
 });
@@ -227,6 +229,82 @@ app.delete("/api/admin/doctors/:doctorId/patients/:patientId", requireAdmin, asy
   if (!ObjectId.isValid(doctorId) || !ObjectId.isValid(patientId)) return res.status(400).json({ error: "Provide valid doctor and patient IDs." });
   await doctorPatientsCollection.updateOne({ doctorId, patientId }, { $set: { status: "removed", removedByAdminId: String(req.adminUser.id), updatedAt: new Date() }, $setOnInsert: { createdAt: new Date() } }, { upsert: true });
   return res.json({ success: true });
+});
+
+app.get("/api/admin/patients", requireAdmin, async (req, res) => {
+  const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
+  const limit = Math.min(50, Math.max(1, Number.parseInt(req.query.limit, 10) || 10));
+  const query = { role: "patient" };
+  const search = typeof req.query.search === "string" ? req.query.search.trim().slice(0, 100) : "";
+  const condition = typeof req.query.condition === "string" ? req.query.condition.trim().slice(0, 160) : "";
+  const from = typeof req.query.from === "string" ? new Date(`${req.query.from}T00:00:00.000Z`) : null;
+  const to = typeof req.query.to === "string" ? new Date(`${req.query.to}T00:00:00.000Z`) : null;
+  if (from && Number.isNaN(from.getTime())) return res.status(400).json({ error: "Provide a valid start date." });
+  if (to && Number.isNaN(to.getTime())) return res.status(400).json({ error: "Provide a valid end date." });
+  if (from || to) {
+    query.createdAt = {};
+    if (from) query.createdAt.$gte = from;
+    if (to) { to.setUTCDate(to.getUTCDate() + 1); query.createdAt.$lt = to; }
+  }
+  if (condition) query.condition = new RegExp(escapeRegex(condition), "i");
+  if (search) {
+    const expression = new RegExp(escapeRegex(search), "i");
+    query.$or = [{ name: expression }, { email: expression }, { phone: expression }, { condition: expression }];
+  }
+  const [total, patients] = await Promise.all([
+    usersCollection.countDocuments(query),
+    usersCollection.find(query).project({ name: 1, email: 1, phone: 1, condition: 1, createdAt: 1, emailVerified: 1 }).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).toArray(),
+  ]);
+  return res.json({ patients: patients.map(({ _id, ...patient }) => ({ ...patient, role: "patient", id: String(_id) })), page, limit, total, totalPages: Math.ceil(total / limit) });
+});
+
+app.post("/api/admin/patients", requireAdmin, async (req, res) => {
+  const { name, email, password, phone = "", condition = "", doctorId = "" } = req.body || {};
+  if (typeof name !== "string" || !name.trim() || name.trim().length > 100) return res.status(400).json({ error: "Enter a patient name up to 100 characters." });
+  if (typeof email !== "string" || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) return res.status(400).json({ error: "Enter a valid email address." });
+  if (typeof password !== "string" || password.length < 8) return res.status(400).json({ error: "Password must contain at least 8 characters." });
+  if (typeof phone !== "string" || phone.trim().length > 40) return res.status(400).json({ error: "Phone number must be 40 characters or fewer." });
+  if (typeof condition !== "string" || condition.trim().length > 500) return res.status(400).json({ error: "Condition must be 500 characters or fewer." });
+  let doctor = null;
+  if (doctorId) {
+    if (!ObjectId.isValid(doctorId)) return res.status(400).json({ error: "Choose a valid doctor." });
+    doctor = await usersCollection.findOne({ _id: new ObjectId(doctorId), role: "doctor" });
+    if (!doctor) return res.status(404).json({ error: "Doctor account not found." });
+  }
+  try {
+    const result = await auth.api.signUpEmail({
+      body: { name: name.trim(), email: email.trim().toLowerCase(), password, role: "patient", phone: phone.trim(), condition: condition.trim() },
+      headers: fromNodeHeaders(req.headers),
+    });
+    const patient = result.user;
+    if (doctor) {
+      await doctorPatientsCollection.updateOne({ doctorId: String(doctor._id), patientId: String(patient.id) }, { $set: { status: "active", addedByAdminId: String(req.adminUser.id), updatedAt: new Date() }, $setOnInsert: { createdAt: new Date() } }, { upsert: true });
+    }
+    return res.status(201).json({ patient: { id: String(patient.id), name: patient.name, email: patient.email, phone: patient.phone, condition: patient.condition, role: "patient", createdAt: patient.createdAt }, assignedDoctor: doctor ? { id: String(doctor._id), name: doctor.name } : null });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Could not create this patient account.";
+    return res.status(409).json({ error: /already|exist/i.test(message) ? "An account with that email already exists." : message });
+  }
+});
+
+app.patch("/api/admin/patients/:patientId", requireAdmin, async (req, res) => {
+  const { patientId } = req.params;
+  const { name, email, phone = "", condition = "" } = req.body || {};
+  if (!ObjectId.isValid(patientId)) return res.status(400).json({ error: "Provide a valid patient ID." });
+  if (typeof name !== "string" || !name.trim() || name.trim().length > 100) return res.status(400).json({ error: "Enter a patient name up to 100 characters." });
+  if (typeof email !== "string" || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) return res.status(400).json({ error: "Enter a valid email address." });
+  if (typeof phone !== "string" || phone.trim().length > 40) return res.status(400).json({ error: "Phone number must be 40 characters or fewer." });
+  if (typeof condition !== "string" || condition.trim().length > 500) return res.status(400).json({ error: "Condition must be 500 characters or fewer." });
+  const patient = await usersCollection.findOne({ _id: new ObjectId(patientId), role: "patient" });
+  if (!patient) return res.status(404).json({ error: "Patient account not found." });
+  const normalizedEmail = email.trim().toLowerCase();
+  if (await usersCollection.findOne({ email: normalizedEmail, _id: { $ne: patient._id } })) return res.status(409).json({ error: "An account with that email already exists." });
+  const emailChanged = normalizedEmail !== String(patient.email).toLowerCase();
+  const data = { name: name.trim(), email: normalizedEmail, phone: phone.trim(), condition: condition.trim(), updatedAt: new Date(), ...(emailChanged ? { emailVerified: false } : {}) };
+  try { await usersCollection.updateOne({ _id: patient._id }, { $set: data }); }
+  catch (error) { if (error?.code === 11000) return res.status(409).json({ error: "An account with that email already exists." }); throw error; }
+  await appointmentsCollection.updateMany({ patientId }, { $set: { patientName: data.name, patientEmail: data.email, patientPhone: data.phone } });
+  return res.json({ patient: { id: patientId, ...data, emailVerified: emailChanged ? false : patient.emailVerified } });
 });
 
 app.post("/api/admin/users", requireAdmin, async (req, res) => {
