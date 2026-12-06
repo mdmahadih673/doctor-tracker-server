@@ -41,10 +41,13 @@ const usersCollection = db.collection("user");
 const doctorPatientsCollection = db.collection("doctorPatients");
 await Promise.all([
   usersCollection.createIndex({ role: 1, createdAt: -1 }),
+  usersCollection.createIndex({ createdAt: -1 }),
   usersCollection.createIndex({ role: 1, specialization: 1, createdAt: -1 }),
   usersCollection.createIndex({ role: 1, condition: 1, createdAt: -1 }),
   appointmentsCollection.createIndex({ doctorId: 1, status: 1, date: 1 }),
   appointmentsCollection.createIndex({ status: 1, date: 1 }),
+  appointmentsCollection.createIndex({ date: 1, time: 1 }),
+  appointmentsCollection.createIndex({ status: 1, date: 1, time: 1 }),
   appointmentsCollection.createIndex({ status: 1, bookingStatus: 1 }),
   doctorPatientsCollection.createIndex({ doctorId: 1, patientId: 1 }, { unique: true }),
   doctorPatientsCollection.createIndex({ doctorId: 1, status: 1, patientId: 1 }),
@@ -111,20 +114,66 @@ app.get("/", (_req, res) => {
 });
 
 app.get("/api/admin/overview", requireAdmin, async (_req, res) => {
-  const [users, appointments] = await Promise.all([
-    usersCollection.find({}).project({ name: 1, email: 1, role: 1, emailVerified: 1, createdAt: 1 }).sort({ createdAt: -1 }).toArray(),
-    appointmentsCollection.find({}).sort({ date: 1, time: 1 }).toArray(),
+  const [totalUsers, totalDoctors, totalPatients, pendingListings, pendingBookings] = await Promise.all([
+    usersCollection.countDocuments({}),
+    usersCollection.countDocuments({ role: "doctor" }),
+    usersCollection.countDocuments({ role: "patient" }),
+    appointmentsCollection.countDocuments({ status: "available", approvalStatus: "pending" }),
+    appointmentsCollection.countDocuments({ status: "booked", $or: [{ bookingStatus: "pending" }, { bookingStatus: { $exists: false } }] }),
   ]);
+  return res.json({ summary: { totalUsers, totalDoctors, totalPatients, pendingListings, pendingBookings } });
+});
+
+app.get("/api/admin/users", requireAdmin, async (req, res) => {
+  const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
+  const limit = Math.min(50, Math.max(1, Number.parseInt(req.query.limit, 10) || 10));
+  const query = {};
+  const role = typeof req.query.role === "string" ? req.query.role : "all";
+  const search = typeof req.query.search === "string" ? req.query.search.trim().slice(0, 100) : "";
+  if (["doctor", "patient"].includes(role)) query.role = role;
   const adminEmails = (process.env.ADMIN_EMAILS || "").split(",").map((email) => email.trim().toLowerCase()).filter(Boolean);
-  return res.json({
-    users: users.map(({ _id, ...user }) => ({
-      ...user,
-      role: adminEmails.includes(String(user.email).toLowerCase()) ? "admin" : (user.role || "patient"),
-      id: String(_id),
-      protected: adminEmails.includes(String(user.email).toLowerCase()) || String(_id) === String(_req.adminUser.id),
-    })),
-    appointments: appointments.map(({ _id, doctorEmail: _doctorEmail, patientId: _patientId, patientEmail: _patientEmail, reviewedByDoctorId: _reviewedByDoctorId, ...appointment }) => ({ ...appointment, id: String(_id) })),
-  });
+  if (role === "admin") query.$or = [{ role: "admin" }, { email: { $in: adminEmails } }];
+  if (search) {
+    const expression = new RegExp(escapeRegex(search), "i");
+    const searchQuery = { $or: [{ name: expression }, { email: expression }, { role: expression }] };
+    if (query.$or) query.$and = [query.$or, searchQuery];
+    else Object.assign(query, searchQuery);
+  }
+  const [total, users] = await Promise.all([
+    usersCollection.countDocuments(query),
+    usersCollection.find(query).project({ name: 1, email: 1, role: 1, emailVerified: 1, createdAt: 1 }).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).toArray(),
+  ]);
+  return res.json({ users: users.map(({ _id, ...user }) => ({ ...user, role: adminEmails.includes(String(user.email).toLowerCase()) ? "admin" : (user.role || "patient"), id: String(_id), protected: adminEmails.includes(String(user.email).toLowerCase()) || String(_id) === String(req.adminUser.id) })), page, limit, total, totalPages: Math.ceil(total / limit) });
+});
+
+app.get("/api/admin/appointments", requireAdmin, async (req, res) => {
+  const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
+  const limit = Math.min(50, Math.max(1, Number.parseInt(req.query.limit, 10) || 10));
+  const query = {};
+  const review = typeof req.query.review === "string" ? req.query.review : "all";
+  if (review === "open") query.status = "available";
+  else if (review === "pending") query.$or = [{ status: "available", approvalStatus: "pending" }, { status: "booked", $or: [{ bookingStatus: "pending" }, { bookingStatus: { $exists: false } }] }];
+  else if (review === "approved") query.$or = [{ status: "available", approvalStatus: "approved" }, { status: "booked", bookingStatus: "approved" }];
+  else if (review === "rejected") query.$or = [{ status: "available", approvalStatus: "rejected" }, { status: "booked", bookingStatus: "rejected" }];
+  const search = typeof req.query.search === "string" ? req.query.search.trim().slice(0, 100) : "";
+  if (search) {
+    const expression = new RegExp(escapeRegex(search), "i");
+    query.$and = [...(query.$and || []), { $or: [{ doctorName: expression }, { patientName: expression }, { patientEmail: expression }, { reason: expression }] }];
+  }
+  const from = typeof req.query.from === "string" ? req.query.from : "";
+  const to = typeof req.query.to === "string" ? req.query.to : "";
+  if (from && !/^\d{4}-\d{2}-\d{2}$/.test(from)) return res.status(400).json({ error: "Provide a valid start date." });
+  if (to && !/^\d{4}-\d{2}-\d{2}$/.test(to)) return res.status(400).json({ error: "Provide a valid end date." });
+  if (from || to) {
+    query.date = {};
+    if (from) query.date.$gte = from;
+    if (to) query.date.$lte = to;
+  }
+  const [total, appointments] = await Promise.all([
+    appointmentsCollection.countDocuments(query),
+    appointmentsCollection.find(query).sort({ date: 1, time: 1 }).skip((page - 1) * limit).limit(limit).toArray(),
+  ]);
+  return res.json({ appointments: appointments.map(({ _id, doctorEmail: _doctorEmail, patientId: _patientId, patientEmail: _patientEmail, reviewedByDoctorId: _reviewedByDoctorId, ...appointment }) => ({ ...appointment, id: String(_id) })), page, limit, total, totalPages: Math.ceil(total / limit) });
 });
 
 app.get("/api/admin/analytics", requireAdmin, async (_req, res) => {
